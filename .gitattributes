@@ -1,2 +1,2 @@
-# Во вложенных patch-файлах пробелы являются данными исходного diff.
+# Whitespace inside a patch file is part of the embedded source diff.
 patches/*.patch -whitespace

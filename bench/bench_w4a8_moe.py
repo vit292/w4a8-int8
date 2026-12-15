@@ -1,13 +1,14 @@
-"""Проверка и замер alpha_w4a8_moe.py на одной карте против боевого Marlin MXFP4 (W4A16).
+"""Validate and benchmark alpha_w4a8_moe.py on one GPU against the production Marlin MXFP4 (W4A16) kernel.
 
   CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=N \\
-      venv/bin/python -I bench/bench_w4a8_moe.py [--T 16,128,...] [--tune] [--out файл.json]
+      venv/bin/python -I bench/bench_w4a8_moe.py [--T 16,128,...] [--tune] [--out results.json]
 
-Запуск — из корня этого репозитория в venv совместимого форка SGLang.
-Окружение JIT SGLang (Marlin): CUDA_HOME, PATH с ninja/nvcc и SGLANG_JIT_CACHE_DIR.
-Формы экспертов K3.1: H = routed_expert_hidden_size = 3584 (не hidden_size 7168!), I = 3072; E=360 / top-8 — столько же строк на эксперта, сколько 720 / 16 в бою, вдвое меньше памяти.
-1) точность: оба ядра против fp32-эталона на тех же весах (MXFP4 → fp32); 2) огрубление блоков с разбросом > 3;
-3) скорость по числу токенов в куске, --tune — перебор плиток."""
+Run from the repository root in a venv containing a compatible SGLang fork.
+The SGLang/Marlin JIT environment needs CUDA_HOME, ninja/nvcc in PATH, and SGLANG_JIT_CACHE_DIR.
+K3.1 expert shapes: H = routed_expert_hidden_size = 3584 (not hidden_size 7168), I = 3072; E=360 / top-8 matches
+the rows per expert of 720 / 16 production routing while using half the memory.
+1) accuracy: both kernels against an FP32 reference on identical MXFP4 weights; 2) coarsening with exponent span > 3;
+3) speed by tokens per chunk, with optional --tune tile sweeping."""
 import argparse
 import json
 import sys
@@ -59,9 +60,9 @@ def routing(T):
     return (w / w.sum(-1, keepdim=True)).float(), ids.to(torch.int32)
 
 
-# --- 2) огрубление: строки с разбросом 5 на маленьком наборе
+# --- 2) coarsening: eight rows per expert with exponent span 5 on a small tensor
 p, s = rand_mx(64, 256, span=2)
-s[:, :8, 0] -= 3   # разброс 5 у 8 строк каждого эксперта
+s[:, :8, 0] -= 3   # create span 5 in eight rows of every expert
 w = W.alpha_w4a8_prepare(p, s)
 assert int(w.shift.max()) <= 3
 ref = torch.stack([torch.stack((p[e] & 15, p[e] >> 4), -1).reshape(64, 256) for e in range(2)])
@@ -74,10 +75,10 @@ for e in range(2):
     ok = torch.equal(d[8:], v[8:])
     rel = ((d[:8] - v[:8]).norm() / v[:8].norm()).item()
     res.setdefault("coarsen", []).append({"exact_rows_equal": ok, "coarsened_rows_rel_err": round(rel, 5)})
-print("огрубление", res["coarsen"], flush=True)
+print("coarsening", res["coarsen"], flush=True)
 del p, s, w
 
-# --- веса и обе подготовки
+# --- weights and both preparation paths
 p13, s13 = rand_mx(2 * INTERMEDIATE, H)
 p2, s2 = rand_mx(H, INTERMEDIATE)
 w13, w2 = W.alpha_w4a8_prepare(p13, s13), W.alpha_w4a8_prepare(p2, s2)
@@ -99,7 +100,7 @@ def marlin(x, tw, ids):
                             workspace=L.workspace, num_bits=4, is_k_full=True)
 
 
-# --- 1) точность против fp32-эталона (64 токена)
+# --- 1) accuracy against the FP32 reference (64 tokens)
 T = 64
 x = torch.randn(T, H, device=dev, dtype=torch.bfloat16)
 tw, ids = routing(T)
@@ -111,7 +112,7 @@ for e in ids.unique().tolist():
     h = xf[rows] @ a.t()
     h = torch.nn.functional.silu(h[:, :INTERMEDIATE]) * h[:, INTERMEDIATE:]
     ref.index_add_(0, rows, (h @ W.alpha_w4a8_dequant(w2, e).t()) * tw[rows, slot][:, None])
-# эталон с тем же квантованием активаций (INT8 группами 128 с округлением) — отделяет ошибку ядра от ошибки A8
+# A reference with the same rounded INT8 activation groups of 128 separates kernel error from A8 quantization error.
 def fq(t):
     q, s = W.alpha_tgq_int8(t.contiguous())
     return q.float() * s.repeat_interleave(W.G, dim=1)
@@ -131,10 +132,10 @@ for name, candidate in (("marlin", marlin(x, tw, ids)), ("w4a8", out)):
     rel = ((candidate.float() - ref).norm() / ref.norm()).item()
     cos = torch.nn.functional.cosine_similarity(candidate.float().flatten(), ref.flatten(), dim=0).item()
     res[name + "_rel_err"], res[name + "_cos"] = round(rel, 5), round(cos, 6)
-print("точность", {k: v for k, v in res.items() if "err" in k or "cos" in k}, flush=True)
+print("accuracy", {k: v for k, v in res.items() if "err" in k or "cos" in k}, flush=True)
 
-# --- 3) скорость
-# одна плитка на оба GEMM; раздельный подбор g1 / g2 — в таблице _TABLE ядра
+# --- 3) speed
+# One tile configuration covers both GEMMs; separate g1/g2 tuning lives in the kernel's _TABLE.
 CFGS = [dict(BM=bm, BN=bn, GROUP_M=8, num_warps=nw, num_stages=2)
         for bm in (16, 32, 64, 128) for bn in (64, 128, 256) for nw in (4, 8) if bn // nw >= 8]
 res["speed"] = {}
@@ -149,12 +150,12 @@ for T in [int(t) for t in args.T.split(",")]:
             try:
                 ms = timeit(lambda: W.alpha_w4a8_moe(x, w13, w2, tw, ids, cfg=c), it=5, warm=2)
             except Exception as ex:
-                print(f"пропуск {c}: {type(ex).__name__}: {ex}", file=sys.stderr, flush=True)
+                print(f"skipping {c}: {type(ex).__name__}: {ex}", file=sys.stderr, flush=True)
                 continue
             if best is None or ms < best[0]:
                 best = (ms, c)
         if best is None:
-            raise RuntimeError(f"ни одна конфигурация не сработала для T={T}")
+            raise RuntimeError(f"no tile configuration succeeded for T={T}")
         r["w4a8_best_ms"], r["w4a8_best_cfg"] = round(best[0], 3), best[1]
     r["speedup"] = round(r["marlin_ms"] / min(r["w4a8_ms"], r.get("w4a8_best_ms", 1e9)), 2)
     res["speed"][T] = r
