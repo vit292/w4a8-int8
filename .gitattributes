@@ -1,0 +1,2 @@
+# Во вложенных patch-файлах пробелы являются данными исходного diff.
+patches/*.patch -whitespace
